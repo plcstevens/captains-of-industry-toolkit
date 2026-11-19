@@ -18,3 +18,9 @@ produces a genuine Fix-now issue and the must-fix badge's RED state
 can be observed on live-shaped data (check_badge.sh CAPTURE=
 live-synthetic-fixnow). Game stats resolve from this folder first
 (stub_game_server.py game_file()).
+
+Addition (2026-11-13, dynamic-fleet stage (a)): bridge-fleet.json is a
+hand-authored synthetic CoiBridge 0.6.7 /coi/v1/fleet payload: one
+calm tower, excavator working, and simPaused true (consistent with
+this capture's game-info) — the Fleet page renders observe-only here.
+NOT a real game state.

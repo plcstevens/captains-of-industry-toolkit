@@ -64,7 +64,9 @@ Four layers, in the order data flows:
   `hello`, `status`, `research`, `census`, `topology`,
   `storages`, `machines`, `power`, `priorities`, `trains`,
   `contracts`, `loans`, `edicts`, `quick-trades`, plus the
-  terrain family (`terrain`, `deposits`, `designations`). If a
+  terrain family (`terrain`, `deposits`, `designations`) and
+  `fleet` (mine-tower pools, vehicle assignments; 0.6.7+;
+  per-vehicle current-job detail 0.6.8+). If a
   bridge route 404s, the mod is absent or older — the companion
   degrades and says so; treat the data as missing, never as
   zero. Full table: [bridge/README.md](bridge/README.md).

@@ -16,7 +16,7 @@ python3 tools/check_serializer_pairs.py
 bash tools/check_qos_guards.sh
 python3 tools/check_repo_structure.py
 python3 tools/lint_mod_packages.py
-for s in place designate log; do bash tools/check_${s}_page.sh; done
+for s in place designate log fleet; do bash tools/check_${s}_page.sh; done
 bash tools/check_badge.sh
 bash tools/check_audit_fail_loud.sh
 bash tools/check_shutdown.sh
@@ -43,6 +43,7 @@ step needed when the owner pastes it.
 | `plan_check.py` / `validate_plan.py` / `plan_to_json.py` | The Python reference plan engine: validation, verdicts, and YAML→JSON generation for game plans. |
 | `check_plan_parity.py` | Proves the Python reference engine and the Rust runner return identical verdicts on every fixture state. |
 | `check_place_page.sh` / `check_designate_page.sh` / `check_log_page.sh` / `check_badge.sh` | End-to-end page checks against the stub game server (the designation check independently re-verifies the sealed job file's hash in Python). |
+| `check_fleet_page.sh` | Fleet page check (stages (a) + A.5): the synthetic starving tower earns its +1 TruckT2 recommendation with evidence, the calm tower shows an explicit no-move, an absent fleet route degrades to the CoiBridge 0.6.7+ remedy, and a paused game renders observe-only with the activity section frozen. Also asserts the Stage A.5 activity section: 0.6.8 job detail renders, the first-poll activity classes appear, and the per-vehicle detail view renders. Asserts the page carries no POST form. |
 | `check_audit_fail_loud.sh` | Breaks the database mid-flow and asserts the UI reports an applied-but-unaudited command instead of claiming success. |
 | `check_shutdown.sh` | Exercises the in-UI Shutdown end to end: top-bar control, confirm page, tokenless POST refused (403), confirmed POST answers the landing page, the process exits 0, the port is released, and a relaunch on the same database passes `PRAGMA integrity_check` with the pre-shutdown snapshot and the shutdown's own Log event intact. |
 | `check_serializer_pairs.py` | Build gate: every mod service that subscribes to saved calendar events must carry its serializer pair and manifest flag, or the build refuses. |

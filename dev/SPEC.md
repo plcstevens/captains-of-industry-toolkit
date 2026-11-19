@@ -2572,3 +2572,260 @@ safer than expected; the sensing does not exist yet.
   does not grant it. No QoS-side executor is proposed: the
   §12 channel is sufficient on current evidence, and if
   that ever changes it takes a new design round.
+
+## Addendum XXXII — Dynamic fleet stage (a) shipped: /fleet sensing + recommendations (2026-11-13)
+
+Stage (a) of Addendum XXXI is built and fully checked. It
+senses and recommends; it applies NOTHING. Artifacts staged
+in `dist/fleet-stage-a/` with a STAGE-A-README (install after
+the 0.6.6 baseline; the weekend bundle is untouched).
+
+- **CoiBridge 0.6.7** — new read-only `GET /coi/v1/fleet` in
+  its own route class (`BridgeRoutesFleet`, its own
+  `[GlobalDependency]`), resolved in its own try/catch at mod
+  init so a fleet-sensing failure can only lose /fleet, never
+  the bridge. manifest.json and `ModVersion` bumped together;
+  readme updated. Payload: `{simStep, stepsPerSecond,
+  simPaused, towers[], vehicles[], owners[], pool{}}`. Tower
+  rows carry proto/pos, `zoneMask` as a STRING (ulong
+  exactness), area vertices + bbox, assigned excavator/truck
+  totals, `allowNonAssignedOutput`, assigned output/input
+  entity ids, and per-excavator rows (state,
+  state-changed step, state age in steps, idle/full,
+  bucket capacity derived as cargo + remaining capacity,
+  cargo). Vehicle rows carry kind (truck/excavator/
+  harvester/planter/other), tile position, `assignedTo` +
+  owner kind, `canBeAssigned`, `hasTrueJob`, refuelling and
+  enable/spawn flags, and truck cargo/capacity. Owners are
+  the competing fleets: fuel stations (entity walk) and tree
+  harvesters (vehicle walk). The pool counts only free
+  trucks/excavators (`CanBeAssigned`). Uncached — the
+  companion polls slowly. Recon round 17
+  (`bridge/dev/MODDING-NOTES.md`) resolved the sim clock:
+  `ISimLoopEvents.CurrentStep`, `SimStep.Value`,
+  `STEPS_PER_SECOND = 10`.
+- **Companion** — `coi/src/fleet.rs` (pure logic, 17 unit
+  tests): payload parsing; joins (sink headroom from the
+  storages payload; remaining-work attribution from
+  designations + deposits against tower area bboxes — a work
+  item intersecting two towers is contested and attributed
+  to neither, and unknown remaining work is NEVER zero; the
+  only attributed zero is deposits summing to 0, or all
+  attributed designations fulfilled with no deposit left);
+  and the Stage A evaluation. `fetch_live` fetches the fleet
+  payload best-effort alongside the other bridge payloads
+  and snapshots carry it as `bridgeFleet`. Session memory
+  (in-memory only): poll history, per-(tower, proto,
+  direction) recommendation cooldowns, and hand-touched
+  detection (a tower whose truck total rose between polls
+  was adjusted outside the tool — stage (a) applies nothing,
+  so any rise is Philip's).
+- **Policy as implemented** (design §3, reduced to the
+  signals stage (a) can prove): demand = excavators dwelling
+  in `WaitingForTruck` (state age ≥ dwell threshold, default
+  200 steps, OR waiting in two consecutive polls),
+  bucket-weighted (bucket/20). Surplus = a truck with no
+  true job in BOTH polls (refuelling trucks never count).
+  Add threshold 1.0 strictly above the remove condition
+  (score exactly 0) — the dead band between is the
+  hysteresis, and the page names it. Vetoes beat scores:
+  full sink, unverifiable or constrained sink headroom, and
+  zero attributed remaining work all block an add. Bounds
+  are suppression rules: free-pool reserve (default 2 per
+  proto), cooldown (default 2 evaluations), recommendation
+  ceiling per evaluation (default 2, strongest claims
+  first), minimum dwell for trucks that arrived since the
+  last poll, hand-touched towers lose removals (adds
+  continue). Paused game, absent payload, or two polls at
+  the same sim step → observe only (fail-closed). Every
+  assessment carries evidence strings and a withheld list —
+  an unexplained outcome is a bug by design rule. Bounds
+  are tunable in coi.toml `[fleet]`.
+- **Stage A simplifications, recorded honestly**: the
+  design's throughput-balance term (target trucks from
+  haul/load cycle times) is NOT implemented — a haul cycle
+  is not measurable from the payloads the bridge serves
+  today, and inventing one would violate the evidence rule.
+  Dwell demand + sustained-idle surplus are the only
+  demand/supply signals. The per-day churn ceiling is
+  per-evaluation (stage (a) has no move history to count a
+  day against).
+- **Page** — Workshop → **Fleet** (`/fleet`), page contract
+  (informs only; nothing is prepared or applied), remedy
+  state via `degraded_bridge(…, "0.6.7")` when the route is
+  absent (with a distinct note when no bridge answers at
+  all), degraded-game state when the game is unreachable.
+  Summary figstrip, free-pool panel with competing owners,
+  per-tower cards (excavator table with state badges and
+  dwell, trucks by proto with jobless counts, starvation
+  score · sink · remaining-work line, verdict badge,
+  evidence and withheld lists), a recommendations summary,
+  and a "how Stage A decides" explainer. No forms, no
+  prepare/apply controls — the page check asserts no POST
+  form exists.
+- **Checks**: cargo test 77/77 (17 new fleet tests covering
+  the add, the sink veto, absent-storages fail-closed, the
+  reserve, the dead band, fresh-waiting unscored, sustained
+  idle remove, single-poll and same-step no-remove,
+  hand-touched suppression, hand-raise detection, cooldown,
+  paused observe-only, the churn ceiling, zero-remaining
+  veto vs unknown-remaining, and config parsing); stub route
+  and synthetic fixtures in both captures (v065: a starving
+  tower that must earn +1 TruckT2 and a calm tower; fixnow:
+  calm + paused); `tools/check_fleet_page.sh` (three passes:
+  recommendation + evidence, absent-route remedy,
+  paused observe-only) wired into the standard sequence in
+  tools/README.md; the FULL standard sequence is green,
+  clippy `-D warnings` clean, cargo fmt applied.
+- **Still UNVERIFIED / owed**: (1) `ISimLoopEvents` DI
+  resolvability — assembly-verified, but the fleet class
+  has never run in a live game; its own try/catch contains
+  the failure to /fleet. (2) The current job TYPE name is
+  not served (the Jobs sequence is non-public) — only
+  `hasTrueJob`/`jobsCount`. (3) Excavator monthly
+  productivity (`OngoingMonthlyData`) is OMITTED from the
+  payload: the shared `ProductivityCounterHistory.Data`
+  decoding is unverified, and an unverified decoding is
+  never shipped as data. (4) `zoneToAssign` untouched, per
+  XXXI. (5) All four assignment commands remain `wired`,
+  not `verified`, until stage (b).
+- **First-live-capture checklist** (do at the first
+  mining-active session with 0.6.7 installed): capture a
+  real `/coi/v1/fleet` payload; diff every field against
+  this schema; confirm `simStep` advances and `simPaused`
+  tracks the game; confirm DI resolved (payload exists at
+  all); watch one excavator enter WaitingForTruck and check
+  `stateAgeSteps` grows at 10 steps/game-second; confirm
+  `hasTrueJob` flips with real truck work; then run the
+  Fleet page against the live save and sanity-read one
+  tower card end to end before any stage (b) work begins.
+
+## Addendum XXXIII — Dynamic fleet stage A.5 shipped: current-job detail + per-vehicle activity tracking (2026-11-13)
+
+Stage A.5 deepens stage (a)'s sensing in the two directions
+Philip asked for: what job each vehicle is actually on, and
+what each vehicle has been doing over time — including a
+proven, evidence-labelled "doing nothing" verdict. Read-only
+throughout; nothing is applied. Artifacts staged in
+`dist/fleet-stage-a5/` with a STAGE-A5-README; the Stage A
+staging and the weekend bundle are untouched. This addendum
+also CORRECTS one Stage A record: XXXII's "still unverified
+(2)" said the current job's type name is not served because
+the Jobs sequence is non-public. The SEQUENCE is non-public;
+the CURRENT job is public. Recon round 18 (bridge/dev/
+MODDING-NOTES.md) settles it from the shipped 0.8.8
+assemblies.
+
+- **Job-recon verdict — case (a), all public.** `PathFindingEntity`
+  (base of every vehicle) exposes PUBLIC `CurrentJob:
+  Option<IVehicleJobReadOnly>`, `CurrentJobInfo`, `JobsCount`,
+  `HasJobs`, `HasTrueJob`. `IVehicleJobReadOnly` gives `Id`
+  (`VehicleJobId.Value`, a stable per-job identity — a job
+  change is detectable by id even while HasTrueJob stays true)
+  and `JobInfo: LocStrFormatted`, whose `.Value` is the game's
+  own finished UI sentence for the job (decompiled
+  CargoDeliveryJob: "Delivering {cargo} to {entity name}").
+  Structured cargo is public via `ICargoDeliveryJob.
+  CargoToDeliver` / `ICargoPickUpJob.CargoToPickup`;
+  `DumpingJob.PrimaryDesignation.OriginTileCoord` is public;
+  `DrivingEntity.IsMoving` and `LifetimeDistanceTraveled`
+  (Fix64, `.RawValue` public) are public. NOT readable, and
+  therefore NOT served or guessed: the job queue beyond the
+  current job (the Jobs sequence is non-public — only the
+  count), any job's internal state enum (non-public), a job's
+  start step (no such member exists — starts are inferred
+  from poll transitions and labelled as inference), and the
+  destination entity's id (the cargo jobs' buffer fields are
+  private; JobInfo names the destination the way the game
+  itself does). No reflection, no non-public member, nothing
+  version-pinned-internal: the serving rule's case (a) holds
+  outright.
+- **CoiBridge 0.6.8** — `BridgeRoutesFleet` vehicle rows gain
+  `isMoving`, `lifetimeDistanceRaw` (raw counter; the unit is
+  deliberately NOT decoded — the companion uses growth only)
+  and a `job` block (`{id, class, info, isTrue, cargoProduct,
+  cargoQty, targetTile?}` or null), built in its own
+  fail-closed helper: a job failure omits the block, never
+  the row. Manifest + ModVersion bumped together. The route
+  stays read-only, Guard-wrapped, in its own DI class with
+  its own try/catch. Built 0 warnings/errors; zip staged.
+- **Activity model (companion, `coi/src/fleet.rs`).**
+  `FleetMemory` now keeps a per-vehicle `VehicleTrack`,
+  folded on every advancing poll alongside the existing
+  history: observation count, first/last steps, the running
+  no-activity spell (start step + the largest poll gap seen
+  inside it), last-moved / last-job / last-cargo-change
+  steps, and a bounded (24) transition timeline — job
+  gained/ended/changed (by job id; a flag-only fallback
+  covers pre-0.6.8 payloads), cargo loaded/emptied/changed
+  (with product), assignment changed (old → new owner),
+  movement started/stopped, refuel flags raised/cleared.
+  Durations are SIM STEPS between observations at known sim
+  steps — paused time cannot inflate them because the sim
+  step does not advance. Session-only by design (like the
+  rest of FleetMemory): snapshot-derived history was
+  considered and rejected for this stage — snapshots are
+  user-driven and irregular, so spells derived from them
+  would be mostly unobserved gaps wearing a timeline's
+  clothes. A restart starts a fresh, honestly-empty session.
+- **Classification (`classify_activity`, pure).** In order:
+  UNSPAWNED / VEHICLE-PAUSED / DISABLED (excluded from idle
+  judgement) → EXCAVATOR-STATE (the game's own state +
+  dwell, verbatim, no inference) → REFUEL (game flags) →
+  WORKING-MOVING (true job + movement: tile displacement,
+  IsMoving, or distance-counter growth) / JOB-STATIONARY
+  (true job, no movement — loading, unloading, waiting and
+  stuck are NOT distinguished; the payload cannot prove
+  which, and the page says so) → the idle family. An idle
+  conviction (IDLE-ASSIGNED, IDLE-FREE, or LOADED-IDLE when
+  cargo is still aboard — flagged hardest) requires ALL of:
+  no true job, no movement and no cargo change since the
+  spell's start step; spell length ≥ `idle_threshold_steps`;
+  observations ≥ `min_idle_polls`; and the largest gap
+  inside the spell ≤ `max_gap_steps` — a longer unobserved
+  gap reports the spell UNPROVEN, never silently counted.
+  Anything short of that renders "not enough evidence" with
+  the reason. A single poll never convicts. Movement is
+  tile displacement between polls and is labelled as such,
+  never as road distance.
+- **Config** — coi.toml `[fleet]` gains `idle_threshold_steps`
+  (default 600 steps = 60 game-seconds), `min_idle_polls`
+  (default 3), `max_gap_steps` (default 1800 steps = 3
+  game-minutes), parsed by the same minimal parser and
+  documented on the page.
+- **UI** — the /fleet page gains a Vehicle activity section
+  (no new top-level page): counts by class, filter + sort
+  via query params, a per-vehicle table (proto, owner,
+  activity badge, idle-for, last movement, last cargo
+  change, current job with class + JobInfo + structured
+  cargo, cargo, position, first evidence line), and a
+  per-vehicle detail view (`/fleet?vehicle=<id>`) with the
+  full evidence list and the transition timeline. A paused
+  game freezes the section and says so; the Stage A rule
+  stands — NO POST forms on the page (the check asserts
+  it). The page contract now names the 0.6.8 job-detail
+  floor; sensing still degrades to the 0.6.7 remedy.
+- **Fixtures + checks**: the v065 synthetic fleet fixture
+  carries the 0.6.8 fields plus three new tower-9001 trucks
+  (9012 refuelling, 9013 unspawned, 9014 vehicle-paused);
+  9010 is job-stationary on a delivery job, 9011
+  working-moving on a pickup job. `check_fleet_page.sh`
+  asserts the activity section, job detail, the first-poll
+  classes, the detail view, and the paused freeze. Eight new
+  unit tests cover working/stationary, the threshold + poll
+  conviction rule, free vs loaded idle, the gap-break rule,
+  refuel/disabled/unspawned exclusion, transition recording,
+  config parsing and job-block parsing. Full standard
+  sequence green; cargo test count in the STAGE-A5-README.
+- **Still unverified / owed**: everything XXXII lists for
+  0.6.7 (the fleet route class has still never run in a live
+  game), plus for 0.6.8: whether `CurrentJob` returns an
+  EmptyJob object or None for an idle vehicle (the companion
+  treats a non-true job as no job either way); whether
+  navigation-leg jobs (DriveToJob) ride as CurrentJob
+  between true jobs; the raw lifetime-distance counter's
+  unit (growth-only use makes this moot for now); and the
+  first live /fleet capture — the STAGE-A5-README carries
+  the checklist. Stage (b) remains a separate, later step
+  on Philip's go; autopilot still needs its own explicit
+  authorisation.

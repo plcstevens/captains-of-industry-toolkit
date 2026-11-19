@@ -63,7 +63,8 @@ public sealed class CoiBridgeMod : DataOnlyMod, IMod {
 		depBuilder.RegisterDependency<BridgeRoutes>().AsSelf();
 		depBuilder.RegisterDependency<BridgeRoutesV6>().AsSelf();
 		depBuilder.RegisterDependency<BridgeRoutesTerrain>().AsSelf();
-		Log.Info("CoiBridge: BridgeRoutes + BridgeRoutesV6 + BridgeRoutesTerrain registered with the dependency builder");
+		depBuilder.RegisterDependency<BridgeRoutesFleet>().AsSelf();
+		Log.Info("CoiBridge: BridgeRoutes + BridgeRoutesV6 + BridgeRoutesTerrain + BridgeRoutesFleet registered with the dependency builder");
 	}
 
 	/// <summary>
@@ -119,6 +120,20 @@ public sealed class CoiBridgeMod : DataOnlyMod, IMod {
 			}
 		} catch (Exception ex) {
 			Log.Error("CoiBridge: terrain route setup failed (other routes unaffected): " + ex.Message);
+		}
+		// v0.6.7 fleet route resolves in its OWN try/catch too:
+		// if IVehiclesManager or ISimLoopEvents cannot be
+		// injected, only /coi/v1/fleet is lost.
+		try {
+			BridgeRoutesFleet routesF = resolver.Resolve<BridgeRoutesFleet>();
+			Log.Info("CoiBridge: BridgeRoutesFleet resolved at Initialize");
+			WebApiServer serverF = resolver.Resolve<WebApiServer>();
+			if (serverF.IsRunning) {
+				int addedF = serverF.ScanObjectForRoutes(routesF);
+				Log.Info("CoiBridge: web server already running; scanned fleet routes, added " + addedF);
+			}
+		} catch (Exception ex) {
+			Log.Error("CoiBridge: fleet route setup failed (other routes unaffected): " + ex.Message);
 		}
 	}
 

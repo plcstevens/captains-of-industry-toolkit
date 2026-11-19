@@ -1,6 +1,7 @@
 mod catalogue;
 mod client;
 mod designate;
+mod fleet;
 mod guides;
 mod plan;
 mod productivity;
@@ -577,6 +578,7 @@ pub(crate) struct Live {
     pub(crate) terrain: Value,          // CoiBridge /coi/v1/terrain summary (Null pre-0.6.5)
     pub(crate) deposits: Value,         // CoiBridge /coi/v1/deposits (Null pre-0.6.5)
     pub(crate) contracts: Value,        // CoiBridge /coi/v1/contracts (Null pre-0.6 / no bridge)
+    pub(crate) fleet: Value,            // CoiBridge /coi/v1/fleet (Null pre-0.6.7 / no bridge)
 }
 
 pub(crate) fn fetch_live(c: &Client) -> Result<Live, String> {
@@ -653,6 +655,11 @@ pub(crate) fn fetch_live(c: &Client) -> Result<Live, String> {
     // board.import-fed-products) — best-effort like every bridge
     // payload; absent means no product is positively import-fed.
     let contracts = get_json(c, "/coi/v1/contracts").unwrap_or(Value::Null);
+    // Fleet sensing (CoiBridge v0.6.7, dynamic-fleet stage (a)):
+    // tower pools, excavator states, vehicle assignments — the
+    // evidence base for the Fleet page's recommendations.
+    // Best-effort like every bridge payload.
+    let fleet = get_json(c, "/coi/v1/fleet").unwrap_or(Value::Null);
     Ok(Live {
         game,
         server,
@@ -666,6 +673,7 @@ pub(crate) fn fetch_live(c: &Client) -> Result<Live, String> {
         terrain,
         deposits,
         contracts,
+        fleet,
     })
 }
 
@@ -723,6 +731,11 @@ pub(crate) fn snapshot_json(live: &Live) -> Value {
         // (canon: board.import-fed-products). Null when the bridge
         // was unreachable or predates the route.
         "bridgeContracts": live.contracts,
+        // Fleet provenance (dynamic-fleet stage (a)): the fleet
+        // payload a snapshot's recommendation reasoning would be
+        // computed from. Null when the bridge was unreachable or
+        // predates 0.6.7. Carried raw; no store rows are derived.
+        "bridgeFleet": live.fleet,
     });
     snap
 }
@@ -1620,6 +1633,7 @@ fn cmd_forecast(cfg: &Config, file: Option<String>) -> i32 {
                 // import-fed exemption is derived from them (canon:
                 // board.import-fed-products — positive evidence only).
                 contracts: Value::Null,
+                fleet: Value::Null,
             }
         }
         None => {
@@ -2017,6 +2031,7 @@ mod tests {
             terrain: Value::Null,
             deposits: Value::Null,
             contracts,
+            fleet: Value::Null,
         }
     }
 

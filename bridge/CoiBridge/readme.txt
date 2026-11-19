@@ -1,9 +1,9 @@
-CoI Bridge v0.6.6 — read-only web API bridge for the Superintendent tool.
+CoI Bridge v0.6.8 — read-only web API bridge for the Superintendent tool.
 Author: Lewis Cameron. For Captain of Industry v0.8.8 (Update 4.3).
 
 INSTALL (prebuilt — no building needed)
 1. Close the game completely.
-2. Unzip CoiBridge-mod-0.6.6.zip. You get a folder named CoiBridge
+2. Unzip CoiBridge-mod-0.6.8.zip. You get a folder named CoiBridge
    containing manifest.json, CoiBridge.dll, readme.txt.
 3. If an older CoiBridge folder already exists in the Mods folder,
    delete it first. Then move the new CoiBridge folder into:
@@ -17,6 +17,51 @@ INSTALL (prebuilt — no building needed)
    Settings -> Miscellaneous -> enable mods, then restart the game.
 5. Load your save. The manifest allows adding this mod to an existing
    save; if the game shows a mod list for the save, tick CoiBridge.
+WHAT'S NEW IN v0.6.8
+The /coi/v1/fleet vehicle rows gain the vehicle's CURRENT JOB,
+read from the game's own public job surface (every member is a
+public property — no internals): job id (a change of id means
+the job changed), job class (CargoDeliveryJob, MiningJob,
+DumpingJob, RefuelSelfJob, ...), the game's own one-line job
+description (e.g. "Delivering 60 Iron ore to ..."), structured
+cargo product + quantity for pickup/delivery jobs, and a dump
+target tile for dumping jobs; plus IsMoving and the raw
+lifetime distance counter (unit deliberately not decoded).
+NOT exposed, because the game does not expose them: the job
+queue beyond the current job, a job's internal phase, its
+start step, and the destination entity's id.
+
+WHAT'S NEW IN v0.6.7
+One new read route — vehicle assignment state, for
+Superintendent's Fleet page (dynamic-fleet stage (a): sensing
+and recommendations only; this mod remains read-only):
+   GET /coi/v1/fleet         current sim step (10 steps = 1 game
+                             second) and pause flag; every Mine
+                             Control Tower with its control area
+                             (polygon vertices + bounding box),
+                             zone mask, assigned excavator/truck
+                             totals, assigned input/output storage
+                             ids, and a per-excavator row (state —
+                             Idle/DoJob/WaitingForTruck/LoadTruck/
+                             WaitingForShovel/GettingUnstuck — how
+                             many sim steps ago it changed, cargo,
+                             IsFull); every vehicle with proto,
+                             kind, tile position, assignment owner
+                             (or null), free-pool eligibility,
+                             HasTrueJob, fuel flags, and for trucks
+                             cargo + capacity; the other assignment
+                             owners (tree harvesters, fuel
+                             stations); and the free pool by proto.
+                             Deliberately NOT served: excavator
+                             monthly productivity counters — their
+                             decoding is unverified, and the bridge
+                             does not serve numbers it cannot
+                             stand behind. If the fleet managers
+                             cannot be resolved, only this route is
+                             lost; the rest of the bridge is
+                             unaffected.
+Everything else is unchanged from v0.6.6.
+
 WHAT'S NEW IN v0.6.6
 One read enrichment, additive only — every existing field keeps
 its name and shape:
@@ -146,7 +191,7 @@ keeps working.
 7. Test in a browser on the same PC:
       http://127.0.0.1:3073/coi/v1/hello
    Expected reply:
-      {"mod":"CoiBridge","version":"0.6.6","gameApi":"v1"}
+      {"mod":"CoiBridge","version":"0.6.7","gameApi":"v1"}
 
 ROUTES (all GET, all read-only)
    /coi/v1/hello            liveness probe
@@ -168,6 +213,12 @@ ROUTES (all GET, all read-only)
    /coi/v1/power            electric power: generation vs demand (kW),
                             plus unverified last day/month/year averages
    /coi/v1/priorities       per-entity custom priorities (visible ids only)
+   /coi/v1/terrain          map dimensions, limits, height summary
+   /coi/v1/terrain/region   exact raw heights for a rectangle
+   /coi/v1/deposits         on-map resource deposits (terrain layers)
+   /coi/v1/designations     mining / dumping designation areas
+   /coi/v1/fleet            mine-tower pools, excavator states,
+                            vehicle assignments, free pool
    /coi/v1/debug/services   discovery report (reflection metadata only)
 
 TROUBLESHOOTING

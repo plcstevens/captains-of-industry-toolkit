@@ -120,6 +120,10 @@ struct State {
     /// accepts only 127.0.0.1/localhost on exactly this port.
     port: u16,
     badge: Mutex<BadgeCache>,
+    /// Dynamic-fleet session memory (stage (a)): poll history,
+    /// recommendation cooldowns and hand-touched towers. In-memory
+    /// only — a restart starts a fresh observation session.
+    fleet_mem: Mutex<crate::fleet::FleetMemory>,
     prepared: Mutex<HashMap<String, Prepared>>,
     prepared_jobs: Mutex<HashMap<String, PreparedJob>>,
     /// Set by the /shutdown POST (daemon round, Addendum XXIV):
@@ -474,6 +478,7 @@ pub fn cmd(cfg: &Config, db_path: &str, args: &[String]) -> i32 {
             reachable: false,
             updated: 0,
         }),
+        fleet_mem: Mutex::new(crate::fleet::FleetMemory::new()),
         prepared: Mutex::new(HashMap::new()),
         prepared_jobs: Mutex::new(HashMap::new()),
         shutdown: AtomicBool::new(false),
@@ -598,6 +603,7 @@ fn route(state: &State, req: &Request) -> Response {
         ("POST", "/place/prepare") => do_place_prepare(state, &session, req),
         ("POST", "/place/confirm") => do_place_confirm(state, &session, req),
         ("GET", "/designate") => page_designate(state, &session),
+        ("GET", "/fleet") => page_fleet(state, &session, req),
         ("POST", "/designate/prepare") => do_designate_prepare(state, &session, req),
         ("POST", "/designate/confirm") => do_designate_confirm(state, &session, req),
         ("GET", "/research") => page_research(state, &session, req),
@@ -1264,6 +1270,7 @@ fn nav_active(title: &str) -> &'static str {
         | "Designation prepare refused — game unreachable"
         | "Designation prepare refused — no game id"
         | "Designation prepare refused — bridge unavailable" => "Designate",
+        "Fleet" => "Fleet",
         "Actions" | "Confirm command" | "Command result" | "Expired" => "Actions",
         "Command catalogue" => "Catalogue",
         "Guides" => "Learn the game",
@@ -1364,6 +1371,12 @@ const SECTIONS: [NavSection; 5] = [
                 "/designate",
                 "layers",
                 "Terrain pads and removals via QoSBuilder",
+            ),
+            (
+                "Fleet",
+                "/fleet",
+                "truck",
+                "Mine-tower truck dispatch — sensing & recommendations",
             ),
         ],
     ),
@@ -1480,6 +1493,11 @@ fn default_ctx(active: &str) -> String {
             ("#pad", "New pad"),
             ("#live", "Live designations"),
             ("#remove", "Remove"),
+        ],
+        "Fleet" => &[
+            ("#pool", "Free pool"),
+            ("#towers", "Towers"),
+            ("#recommendations", "Recommendations"),
         ],
         "Snapshots" => &[
             ("#store", "Store"),
@@ -6656,7 +6674,7 @@ fn page_manual(state: &State, session: &Session) -> Response {
          <p>Every page declares its contract at its head — what it owns, whether it acts or only informs, and what data it needs. The domains:</p>\
          <table class=\"table--compact\"><tbody>\
          <tr><td><b>Monitor</b></td><td>Overview, Issues, Products, Terrain — the state of your run, read live.</td></tr>\
-         <tr><td><b>Workshop</b></td><td>Entities, Research, Trade, Actions, Catalogue, Place, Designate — where changes are prepared and confirmed.</td></tr>\
+         <tr><td><b>Workshop</b></td><td>Entities, Research, Trade, Actions, Catalogue, Place, Designate, Fleet — where changes are prepared and confirmed (Fleet only recommends).</td></tr>\
          <tr><td><b>Guidance</b></td><td>Learn the game (failure-mode guides), Learn the tool (this page), Why it suggests (the reasoning rules).</td></tr>\
          <tr><td><b>Plans</b></td><td>Step-by-step run plans with phase gates — reference, until a supervised session walks one.</td></tr>\
          <tr><td><b>Records</b></td><td>Snapshots and the Log — what happened, stored locally.</td></tr>\
@@ -7657,6 +7675,607 @@ function filterMachines(){var q=document.getElementById('mfilter').value.toLower
 /// designations. Terrain (x, y) is the same grid as every entity
 /// position the companion serves; heights are in tiles
 /// (1 tile = 2 m; one tile-cubed = 8 m3).
+/// The Fleet page (Workshop; dev/DYNAMIC-FLEET-DESIGN.md §3,
+/// SPEC Addendum XXXII). Stage (a) is READ-ONLY: it senses
+/// CoiBridge 0.6.7's /coi/v1/fleet, joins storages, designations
+/// and deposits, scores every Mine Control Tower with
+/// crate::fleet, and renders each recommendation — or the
+/// explicit reason there is none. Nothing is prepared or applied
+/// from this page; supervised applies are stage (b), a separate
+/// later step, and autopilot needs its own authorisation.
+fn page_fleet(state: &State, session: &Session, req: &Request) -> Response {
+    let head = |body: &mut String| {
+        body.push_str(&page_head(
+            "Workshop",
+            "Fleet",
+            "Mine-tower truck dispatch: which towers are starving, which have trucks to spare, and what the free pool can give — with the reasoning shown.",
+            "",
+        ));
+        body.push_str(&contract_strip(
+            "Mine Control Tower truck pools and the free vehicle pool",
+            "Informs only — Stage A recommends type+count moves; nothing is prepared or applied from this page",
+            "CoiBridge 0.6.7 /coi/v1/fleet joined with storages, designations and deposits — degrades to a remedy when the route is absent; per-vehicle current-job detail needs CoiBridge 0.6.8",
+        ));
+    };
+    let live = match fetch_live(&client(state)) {
+        Ok(l) => l,
+        Err(e) => {
+            let mut body = String::new();
+            head(&mut body);
+            body.push_str(&degraded_game(&e));
+            return Response::html(200, layout(state, session, "Fleet", &body));
+        }
+    };
+    let mut body = String::new();
+    head(&mut body);
+    let Some(payload) = crate::fleet::parse_payload(&live.fleet) else {
+        body.push_str(&degraded_bridge("Fleet data", "0.6.7"));
+        if !bridge_present(state) {
+            body.push_str(
+                "<div class=\"empty\">No CoiBridge answered at all on this save — the mod may not be installed, or the bridge is not loaded with this save.</div>",
+            );
+        }
+        return Response::html(200, layout(state, session, "Fleet", &body));
+    };
+    let storages = bridge_json(state, "/coi/v1/storages");
+    let designations = bridge_json(state, "/coi/v1/designations");
+    let deposits_ref = if live.deposits.is_null() {
+        None
+    } else {
+        Some(&live.deposits)
+    };
+    let joins = crate::fleet::build_joins(storages.as_ref(), designations.as_ref(), deposits_ref);
+    let cfg = crate::fleet::load_fleet_config(&state.db_path);
+    let (cur, eval, hand_touched, tracks) = {
+        let mut mem = state.fleet_mem.lock().unwrap_or_else(|p| p.into_inner());
+        mem.observe(payload, now_unix());
+        let cur = mem.last.clone().expect("observe stores a poll");
+        let ev = crate::fleet::evaluate(&cur, mem.prev.as_ref(), &joins, &cfg, &mem);
+        let eval_count = mem.eval_count;
+        for k in &ev.reco_keys {
+            mem.last_reco.insert(k.clone(), eval_count);
+        }
+        let ht = mem.hand_touched.clone();
+        let tracks = mem.activity.clone();
+        (cur, ev, ht, tracks)
+    };
+    use crate::fleet::Verdict;
+    if cur.sim_paused {
+        body.push_str(
+            "<div class=\"callout callout--danger\"><b>Game paused.</b> Sensing continues, but no recommendation is actionable while the sim is stopped.</div>",
+        );
+    }
+    let waiting = cur
+        .towers
+        .iter()
+        .flat_map(|t| t.excavators.iter())
+        .filter(|e| e.state == "WaitingForTruck")
+        .count();
+    let free_total: i64 = cur.free_by_proto.values().sum();
+    let reco_n = eval
+        .assessments
+        .iter()
+        .filter(|a| matches!(a.verdict, Verdict::Add { .. } | Verdict::Remove { .. }))
+        .count();
+    body.push_str(&figstrip(&[
+        fig("Mine towers", &fmt_num(&json!(cur.towers.len())), false),
+        fig(
+            "Excavators waiting for a truck",
+            &fmt_num(&json!(waiting)),
+            waiting > 0,
+        ),
+        fig("Free vehicles in pool", &fmt_num(&json!(free_total)), false),
+        fig("Recommendations", &fmt_num(&json!(reco_n)), false),
+        fig("Sim step", &fmt_num(&json!(cur.sim_step)), false),
+    ]));
+
+    // ---- free pool ----
+    body.push_str("<div class=\"panel\" id=\"pool\"><h2>Free pool</h2>");
+    if cur.free_by_proto.is_empty() {
+        body.push_str(
+            "<p class=\"sub\">The free pool is empty — no tower can be given a vehicle until something is released.</p>",
+        );
+    } else {
+        body.push_str("<table><tr><th>Vehicle</th><th>Free</th><th>Above reserve</th></tr>");
+        let mut protos: Vec<&String> = cur.free_by_proto.keys().collect();
+        protos.sort();
+        for p in protos {
+            let n = cur.free_by_proto[p];
+            body.push_str(&format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td></tr>",
+                esc(p),
+                fmt_num(&json!(n)),
+                fmt_num(&json!((n - cfg.reserve_free).max(0)))
+            ));
+        }
+        body.push_str("</table>");
+        body.push_str(&format!(
+            "<p class=\"sub\">Reserve: {} free vehicle(s) per type are never recommended away — general logistics keeps its breathing room. Type+count assignment draws ONLY from this pool; it cannot take a vehicle off another owner.</p>",
+            cfg.reserve_free
+        ));
+    }
+    if cur.max_vehicles_limit > 0 {
+        body.push_str(&format!(
+            "<p class=\"sub\">Vehicle limit: {} slot(s) left of {}.</p>",
+            fmt_num(&json!(cur.vehicles_limit_left)),
+            fmt_num(&json!(cur.max_vehicles_limit))
+        ));
+    }
+    if !cur.owners.is_empty() {
+        body.push_str("<h3>Other vehicle owners</h3><table><tr><th>Owner</th><th>Type</th><th>Vehicles</th></tr>");
+        for o in &cur.owners {
+            let kind_word = match o.kind.as_str() {
+                "fuelStation" => "Fuel station",
+                "harvester" => "Tree harvester",
+                _ => "Other",
+            };
+            body.push_str(&format!(
+                "<tr><td>{} #{}</td><td>{}</td><td>{}</td></tr>",
+                esc(&o.proto),
+                o.id,
+                kind_word,
+                fmt_num(&json!(o.vehicles_total))
+            ));
+        }
+        body.push_str("</table><p class=\"sub\">These fleets compete for the same free pool. Stage A never recommends taking a vehicle from an owner — that needs the concrete-vehicle commands, which stay supervised-only.</p>");
+    }
+    body.push_str("</div>");
+
+    // ---- towers ----
+    body.push_str("<h2 id=\"towers\">Mine towers</h2>");
+    if cur.towers.is_empty() {
+        body.push_str(
+            "<div class=\"empty\">No Mine Control Towers in this save — build one and this page starts sensing.</div>",
+        );
+    }
+    for t in &cur.towers {
+        let a = eval.assessments.iter().find(|x| x.tower_id == t.id);
+        body.push_str("<div class=\"panel\">");
+        body.push_str(&format!(
+            "<h3>{} #{} <span class=\"sub\">tile {}, {} · height {}</span></h3>",
+            esc(&t.proto),
+            t.id,
+            t.pos[0],
+            t.pos[1],
+            t.pos[2]
+        ));
+        if hand_touched.contains(&t.id) {
+            body.push_str(&format!(
+                "<p>{} <span class=\"sub\">This tower's truck count rose outside Superintendent — removals are suspended for the session; adds are still allowed.</span></p>",
+                badge("warning", "Hand-managed")
+            ));
+        }
+        body.push_str(&figstrip(&[
+            fig("Excavators", &fmt_num(&json!(t.excavators_total)), false),
+            fig("Trucks assigned", &fmt_num(&json!(t.trucks_total)), false),
+            fig(
+                "Area (tiles)",
+                &format!(
+                    "x {}–{}, y {}–{}",
+                    t.bbox_min[0], t.bbox_max[0], t.bbox_min[1], t.bbox_max[1]
+                ),
+                false,
+            ),
+            fig("Zone mask", &esc(&t.zone_mask), false),
+        ]));
+        if !t.excavators.is_empty() {
+            body.push_str("<table><tr><th>Excavator</th><th>State</th><th>In state</th><th>Cargo</th><th>Bucket</th></tr>");
+            for e in &t.excavators {
+                let (variant, word) = match e.state.as_str() {
+                    "WaitingForTruck" => ("warning", "Waiting for truck"),
+                    "GettingUnstuck" => ("critical", "Getting unstuck"),
+                    "Idle" => ("paused", "Idle"),
+                    _ => ("info", e.state.as_str()),
+                };
+                let cargo = match &e.cargo_product {
+                    Some(p) => format!(
+                        "{} {}",
+                        fmt_num(&json!(e.cargo_qty)),
+                        esc(live.names.get(p).map(|s| s.as_str()).unwrap_or(p.as_str()))
+                    ),
+                    None => fmt_num(&json!(e.cargo_qty)),
+                };
+                body.push_str(&format!(
+                    "<tr><td>{} #{}</td><td>{}</td><td>{} steps ({} game-sec)</td><td>{}</td><td>{}</td></tr>",
+                    esc(&e.proto),
+                    e.id,
+                    badge(variant, word),
+                    fmt_num(&json!(e.state_age_steps)),
+                    fmt_num(&json!(e.state_age_steps / cur.steps_per_second.max(1))),
+                    cargo,
+                    fmt_num(&json!(e.bucket_capacity))
+                ));
+            }
+            body.push_str("</table>");
+        }
+        // Assigned trucks by proto, with the jobless count.
+        let mut by_proto: Vec<(String, i64, i64)> = Vec::new();
+        for v in cur
+            .vehicles
+            .iter()
+            .filter(|v| v.kind == "truck" && v.assigned_to == Some(t.id))
+        {
+            let e = by_proto
+                .iter_mut()
+                .find(|(p, _, _)| *p == v.proto)
+                .map(|e| {
+                    e.1 += 1;
+                    if !v.has_true_job {
+                        e.2 += 1;
+                    }
+                });
+            if e.is_none() {
+                let idle = if v.has_true_job { 0 } else { 1 };
+                by_proto.push((v.proto.clone(), 1, idle));
+            }
+        }
+        if !by_proto.is_empty() {
+            let parts: Vec<String> = by_proto
+                .iter()
+                .map(|(p, n, idle)| format!("{} ×{} ({} with no true job)", esc(p), n, idle))
+                .collect();
+            body.push_str(&format!(
+                "<p class=\"sub\">Trucks here: {}.</p>",
+                parts.join(" · ")
+            ));
+        }
+        if let Some(a) = a {
+            let verdict_html = match &a.verdict {
+                Verdict::Add { proto } => badge("info", &format!("Recommend: add 1 {proto}")),
+                Verdict::Remove { proto } => {
+                    badge("info", &format!("Recommend: release 1 {proto}"))
+                }
+                Verdict::NoMove => badge("ok", "No move"),
+                Verdict::ObserveOnly => badge("paused", "Observe only"),
+            };
+            body.push_str(&format!("<p>{}</p>", verdict_html));
+            let sink_note = match &a.sink {
+                crate::fleet::Sink::Known { free, total } => {
+                    format!(
+                        "sink headroom {} free of {}",
+                        fmt_num(&json!(free)),
+                        fmt_num(&json!(total))
+                    )
+                }
+                crate::fleet::Sink::Full { total } => {
+                    format!("sink FULL (0 free of {})", fmt_num(&json!(total)))
+                }
+                crate::fleet::Sink::Constrained => {
+                    "sink constrained — no assigned outputs and overflow deliveries off".to_string()
+                }
+                crate::fleet::Sink::Open => {
+                    "sink open — tower may deliver to any storage".to_string()
+                }
+                crate::fleet::Sink::Unknown => "sink headroom unverifiable".to_string(),
+            };
+            let remaining_note = match a.remaining {
+                Some(n) if n > 0 => format!(
+                    "remaining work ≈{} (geometric estimate)",
+                    fmt_num(&json!(n))
+                ),
+                Some(_) => "remaining work: none — this tower is worked out".to_string(),
+                None => "remaining work unknown — never read as zero".to_string(),
+            };
+            body.push_str(&format!(
+                "<p class=\"sub\">Starvation score {:.1} · {} · {}.</p>",
+                a.starvation_score,
+                esc(&sink_note),
+                esc(&remaining_note)
+            ));
+            if !a.evidence.is_empty() {
+                body.push_str("<ul>");
+                for e in &a.evidence {
+                    body.push_str(&format!("<li>{}</li>", esc(e)));
+                }
+                body.push_str("</ul>");
+            }
+            if !a.suppressed.is_empty() {
+                body.push_str("<p class=\"sub\">Withheld:</p><ul>");
+                for s in &a.suppressed {
+                    body.push_str(&format!("<li>{}</li>", esc(s)));
+                }
+                body.push_str("</ul>");
+            }
+        }
+        body.push_str("</div>");
+    }
+
+    // ---- vehicle activity (Stage A.5) ----
+    {
+        use crate::fleet::{classify_activity, fmt_steps, owner_label};
+        let sps = cur.steps_per_second.max(1);
+        let ex_by_id: std::collections::HashMap<i64, &crate::fleet::ExcavatorRow> = cur
+            .towers
+            .iter()
+            .flat_map(|t| t.excavators.iter())
+            .map(|e| (e.id, e))
+            .collect();
+        let mut rows: Vec<(
+            &crate::fleet::VehicleRow,
+            crate::fleet::VehicleActivity,
+            Option<&crate::fleet::VehicleTrack>,
+        )> = Vec::new();
+        for v in &cur.vehicles {
+            let track = tracks.get(&v.id);
+            let act = classify_activity(
+                v,
+                ex_by_id.get(&v.id).copied(),
+                track,
+                cur.sim_step,
+                sps,
+                &cfg,
+            );
+            rows.push((v, act, track));
+        }
+        body.push_str("<h2 id=\"activity\">Vehicle activity</h2>");
+        body.push_str("<div class=\"panel\">");
+        if cur.sim_paused {
+            body.push_str("<p><b>Game paused — activity is frozen.</b> The sim step is not advancing, so no duration on this page grows and no new idle spell can be proven until the game runs again.</p>");
+        }
+        body.push_str("<p class=\"sub\">What every vehicle is doing right now, inferred from repeated /fleet polls in this server session. Tracking starts when this server first polls the fleet and stops at restart — durations are sim steps between observations, never reconstructed across an unobserved gap. Movement means tile displacement between polls (or the game's IsMoving flag / lifetime-distance counter growing), not road distance.</p>");
+        // Counts by class, in a fixed display order.
+        let order: [(&str, &str); 12] = [
+            ("loaded-idle", "Loaded and idle"),
+            ("idle-assigned", "Idle — assigned"),
+            ("idle-free", "Idle — free pool"),
+            ("refuel", "Needs refuelling"),
+            ("job-stationary", "Has job — not moving"),
+            ("working-moving", "Working — moving"),
+            ("excavator-state", "Excavator (game state)"),
+            ("no-job", "No job — recently active"),
+            ("insufficient", "Not enough evidence"),
+            ("disabled", "Disabled"),
+            ("vehicle-paused", "Vehicle paused"),
+            ("unspawned", "Not spawned"),
+        ];
+        let mut count_figs: Vec<String> = Vec::new();
+        for (slug, word) in order {
+            let n = rows.iter().filter(|r| r.1.slug == slug).count();
+            if n > 0 {
+                count_figs.push(fig(
+                    word,
+                    &fmt_num(&json!(n)),
+                    matches!(slug, "loaded-idle" | "idle-assigned"),
+                ));
+            }
+        }
+        if !count_figs.is_empty() {
+            body.push_str(&figstrip(&count_figs));
+        }
+        let class_f = req.query.get("class").cloned().unwrap_or_default();
+        let sort_f = req.query.get("sort").map(|s| s.as_str()).unwrap_or("idle");
+        let mut link_parts: Vec<String> = vec![format!(
+            "<a href=\"/fleet?sort={}#activity\">All</a>",
+            esc(sort_f)
+        )];
+        for (slug, word) in order {
+            let n = rows.iter().filter(|r| r.1.slug == slug).count();
+            if n > 0 {
+                link_parts.push(format!(
+                    "<a href=\"/fleet?class={}&sort={}#activity\">{} ({})</a>",
+                    slug,
+                    esc(sort_f),
+                    word,
+                    n
+                ));
+            }
+        }
+        body.push_str(&format!(
+            "<p class=\"sub\">Filter: {} · Sort: <a href=\"/fleet?class={}&sort=idle#activity\">longest idle</a> · <a href=\"/fleet?class={}&sort=proto#activity\">vehicle type</a> · <a href=\"/fleet?class={}&sort=owner#activity\">owner</a></p>",
+            link_parts.join(" · "),
+            esc(&class_f),
+            esc(&class_f),
+            esc(&class_f)
+        ));
+        let mut shown: Vec<_> = rows
+            .iter()
+            .filter(|r| class_f.is_empty() || r.1.slug == class_f)
+            .collect();
+        match sort_f {
+            "proto" => shown.sort_by(|a, b| a.0.proto.cmp(&b.0.proto).then(a.0.id.cmp(&b.0.id))),
+            "owner" => shown.sort_by(|a, b| {
+                a.0.assigned_to
+                    .unwrap_or(0)
+                    .cmp(&b.0.assigned_to.unwrap_or(0))
+                    .then(a.0.id.cmp(&b.0.id))
+            }),
+            _ => shown.sort_by(|a, b| {
+                b.1.idle_for_steps
+                    .unwrap_or(0)
+                    .cmp(&a.1.idle_for_steps.unwrap_or(0))
+                    .then(a.0.id.cmp(&b.0.id))
+            }),
+        }
+        if shown.is_empty() {
+            body.push_str("<div class=\"empty\">No vehicles match this filter.</div>");
+        } else {
+            body.push_str("<table><tr><th>Vehicle</th><th>Owner</th><th>Activity</th><th>Idle for</th><th>Last movement</th><th>Last cargo change</th><th>Current job</th><th>Cargo</th><th>Pos</th><th>Evidence</th></tr>");
+            for (v, act, track) in &shown {
+                let variant = match act.slug {
+                    "loaded-idle" => "critical",
+                    "idle-assigned" | "refuel" => "warning",
+                    "working-moving" => "ok",
+                    "job-stationary" | "excavator-state" => "info",
+                    _ => "paused",
+                };
+                let idle_cell = match act.idle_for_steps {
+                    Some(s) => esc(&fmt_steps(s, sps)),
+                    None => "—".to_string(),
+                };
+                let step_ago = |opt: Option<i64>| -> String {
+                    match opt {
+                        Some(s) => format!(
+                            "step {} ({} ago)",
+                            fmt_num(&json!(s)),
+                            esc(&fmt_steps(cur.sim_step - s, sps))
+                        ),
+                        None => "—".to_string(),
+                    }
+                };
+                let last_moved = track.and_then(|t| t.last_moved_step);
+                let last_cargo = track.and_then(|t| t.last_cargo_change_step);
+                let job_cell = match &v.job {
+                    Some(j) => {
+                        let mut s = esc(&j.class);
+                        if let Some(info) = &j.info {
+                            s.push_str(&format!(" — {}", esc(info)));
+                        }
+                        if let (Some(p), Some(q)) = (&j.cargo_product, j.cargo_qty) {
+                            s.push_str(&format!(
+                                " ({} × {})",
+                                fmt_num(&json!(q)),
+                                esc(live.names.get(p).map(|x| x.as_str()).unwrap_or(p.as_str()))
+                            ));
+                        }
+                        s
+                    }
+                    None => {
+                        if v.has_true_job {
+                            format!("{} job(s) — detail needs CoiBridge 0.6.8+", v.jobs_count)
+                        } else {
+                            "—".to_string()
+                        }
+                    }
+                };
+                let cargo_cell = if v.kind == "truck" {
+                    match &v.cargo_product {
+                        Some(p) => format!(
+                            "{} × {}",
+                            fmt_num(&json!(v.cargo_qty)),
+                            esc(live.names.get(p).map(|x| x.as_str()).unwrap_or(p.as_str()))
+                        ),
+                        None => fmt_num(&json!(v.cargo_qty)),
+                    }
+                } else {
+                    "—".to_string()
+                };
+                let evidence_cell = act.evidence.first().map(|e| esc(e)).unwrap_or_default();
+                body.push_str(&format!(
+                    "<tr><td><a href=\"/fleet?vehicle={}#activity\">{} #{}</a></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}, {}</td><td class=\"sub\">{}</td></tr>",
+                    v.id,
+                    esc(&v.proto),
+                    v.id,
+                    esc(&owner_label(v)),
+                    badge(variant, &act.label),
+                    idle_cell,
+                    step_ago(last_moved),
+                    step_ago(last_cargo),
+                    job_cell,
+                    cargo_cell,
+                    v.pos[0],
+                    v.pos[1],
+                    evidence_cell
+                ));
+            }
+            body.push_str("</table>");
+        }
+        // Per-vehicle detail: transition timeline.
+        if let Some(id_s) = req.query.get("vehicle") {
+            if let Ok(want) = id_s.parse::<i64>() {
+                match cur.vehicles.iter().find(|v| v.id == want) {
+                    Some(v) => {
+                        let track = tracks.get(&v.id);
+                        let act = classify_activity(
+                            v,
+                            ex_by_id.get(&v.id).copied(),
+                            track,
+                            cur.sim_step,
+                            sps,
+                            &cfg,
+                        );
+                        body.push_str(&format!(
+                            "<h3>{} #{} — activity detail</h3>",
+                            esc(&v.proto),
+                            v.id
+                        ));
+                        body.push_str(&format!("<p>{}</p>", badge("info", &act.label)));
+                        body.push_str("<ul>");
+                        for e in &act.evidence {
+                            body.push_str(&format!("<li>{}</li>", esc(e)));
+                        }
+                        body.push_str("</ul>");
+                        match track {
+                            Some(t) => {
+                                body.push_str(&format!(
+                                    "<p class=\"sub\">Tracked since step {} · {} poll(s) · last poll at step {}.</p>",
+                                    fmt_num(&json!(t.first_step)),
+                                    t.observations,
+                                    fmt_num(&json!(t.last_step))
+                                ));
+                                if t.events.is_empty() {
+                                    body.push_str("<p class=\"sub\">No transitions observed yet — a job gain/loss, cargo change, assignment change, movement start/stop or refuel-flag change will appear here.</p>");
+                                } else {
+                                    body.push_str("<table><tr><th>Step</th><th>When</th><th>Transition</th></tr>");
+                                    for e in t.events.iter().rev() {
+                                        body.push_str(&format!(
+                                            "<tr><td>{}</td><td>{} before the current step</td><td>{}</td></tr>",
+                                            fmt_num(&json!(e.step)),
+                                            esc(&fmt_steps(cur.sim_step - e.step, sps)),
+                                            esc(&e.text)
+                                        ));
+                                    }
+                                    body.push_str("</table>");
+                                }
+                            }
+                            None => {
+                                body.push_str("<p class=\"sub\">Not tracked yet — tracking begins with this server's first fleet poll.</p>");
+                            }
+                        }
+                    }
+                    None => {
+                        body.push_str(&format!(
+                            "<p class=\"sub\">Vehicle #{} is not in the current fleet payload.</p>",
+                            want
+                        ));
+                    }
+                }
+            }
+        }
+        body.push_str("</div>");
+    }
+
+    // ---- recommendations summary ----
+    body.push_str("<h2 id=\"recommendations\">Recommendations</h2>");
+    let mut reco_lines: Vec<String> = Vec::new();
+    for a in &eval.assessments {
+        let t = cur.towers.iter().find(|x| x.id == a.tower_id);
+        let tname = t
+            .map(|t| format!("{} #{}", esc(&t.proto), t.id))
+            .unwrap_or_else(|| format!("#{}", a.tower_id));
+        match &a.verdict {
+            Verdict::Add { proto } => reco_lines.push(format!(
+                "<li><b>{tname}</b>: add one <b>{}</b> from the free pool.</li>",
+                esc(proto)
+            )),
+            Verdict::Remove { proto } => reco_lines.push(format!(
+                "<li><b>{tname}</b>: release one <b>{}</b> back to the free pool.</li>",
+                esc(proto)
+            )),
+            _ => {}
+        }
+    }
+    if reco_lines.is_empty() {
+        body.push_str(
+            "<div class=\"panel\"><p>No moves recommended in this evaluation. Every tower card above shows its reasoning — starvation below the threshold, a veto, or a suppression rule.</p></div>",
+        );
+    } else {
+        body.push_str("<div class=\"panel\"><ul>");
+        for l in &reco_lines {
+            body.push_str(l);
+        }
+        body.push_str("</ul><p class=\"sub\">Recommendations are advice only in Stage A. Applying one is a deliberate in-game act (Assign vehicles on the tower) until stage (b) adds supervised prepare → confirm → audit applies.</p></div>");
+    }
+
+    body.push_str(
+        "<details><summary>How Stage A decides — and what it cannot do</summary>\
+         <p><b>Demand</b> is dwell evidence: an excavator sitting in WaitingForTruck past the dwell threshold (or seen waiting in two consecutive polls), weighted by bucket size. <b>Surplus</b> is a truck with no true job in two consecutive polls — a refuelling truck never counts, and a truck that only just arrived is protected by minimum dwell. <b>Vetoes</b> beat scores: a full sink, unverifiable sink headroom, or zero attributed remaining work blocks any add. Remaining work is a geometric estimate — deposit regions overlapping the tower's area box; a region shared by two towers counts for neither, and unknown is never shown as zero.</p>\
+         <p><b>Bounds</b> (coi.toml <code>[fleet]</code>): a free-pool reserve per vehicle type, an add threshold above the remove condition (the dead band between them is deliberate hysteresis), a per-tower recommendation cooldown, and a ceiling on recommendations per evaluation. A tower whose truck count rises outside Superintendent is treated as hand-managed: removals stop for the session, adds continue.</p>\
+         <p><b>Stage A applies nothing.</b> Stage (b) — supervised applies through prepare → confirm → audit with read-back verdicts — is a separate, later step. Autopilot would need its own explicit authorisation.</p>\
+         <p><b>Vehicle activity (Stage A.5)</b> classifies each vehicle from repeated polls in this server session: working–moving, has-job–not-moving (loading, unloading, waiting and stuck are deliberately NOT distinguished — the payload cannot prove which), idle (assigned / free pool / still loaded), needs refuelling, and the game's own excavator state verbatim. “Idle” is only asserted after no true job, no tile movement and no cargo change across the idle threshold with at least the minimum poll count and no over-long unobserved gap inside the spell — otherwise the vehicle reads “not enough evidence” and says why. Bounds (coi.toml <code>[fleet]</code>): <code>idle_threshold_steps</code> (default 600 steps = 60 game-seconds), <code>min_idle_polls</code> (default 3), <code>max_gap_steps</code> (default 1800 steps = 3 game-minutes). Current-job detail (class, the game's own one-line description, cargo) comes from CoiBridge 0.6.8; the job queue beyond the current job, a job's internal phase and its start step are not exposed by the game and are not guessed — job starts are inferred from poll-to-poll transitions and labelled as such.</p></details>",
+    );
+    Response::html(200, layout(state, session, "Fleet", &body))
+}
+
 fn page_terrain(state: &State, session: &Session, req: &Request) -> Response {
     let live = match fetch_live(&client(state)) {
         Ok(l) => l,
@@ -9372,6 +9991,7 @@ mod tests {
                 reachable: false,
                 updated: 0,
             }),
+            fleet_mem: Mutex::new(crate::fleet::FleetMemory::new()),
             prepared: Mutex::new(HashMap::new()),
             prepared_jobs: Mutex::new(HashMap::new()),
             shutdown: AtomicBool::new(false),

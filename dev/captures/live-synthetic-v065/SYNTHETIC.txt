@@ -10,3 +10,23 @@ row per 4x4 designation cell (the 0.6.5-era file wrongly carried merged
 ("MiningDesignator" / "DumpingDesignator", not the display-name-like
 "MiningDesignation"), plus the 0.6.6 fields corners (ctor order:
 origin, plusX, plusXY, plusY) and centerRaw (Fix32; 65536 = 1 tile).
+
+Addition (2026-11-13, dynamic-fleet stage (a)): bridge-fleet.json is a
+hand-authored synthetic CoiBridge 0.6.7 /coi/v1/fleet payload in the
+route's shape: tower 9001's ExcavatorT2 has dwelt in WaitingForTruck
+for 3,600 steps with 4 free TruckT2 in the pool and sink storage 234
+at 149/500, so the Fleet page must recommend +1 TruckT2 there; tower
+9020 is calm (excavator working, trucks on jobs) and must show an
+explicit no-move. NOT a real game state.
+
+Addition (2026-11-13, dynamic-fleet stage A.5): bridge-fleet.json vehicle
+rows now carry the CoiBridge 0.6.8 job surface (recon round 18): isMoving,
+lifetimeDistanceRaw, and a job block (id, class, the game's JobInfo
+sentence, structured cargo) for the vehicles with jobs; three new tower-9001
+trucks exercise the activity classes — 9012 refuelling (RefuelSelfJob +
+needsRefueling), 9013 unspawned, 9014 vehicle-paused. Truck 9010 has a
+delivery job and is not moving (job-stationary); 9011 is moving on a pickup
+job (working-moving). Tower 9001 trucksTotal is now 5. A single static
+payload can only ever show first-poll activity classes; idle convictions
+need repeated polls and are covered by the fleet.rs unit tests. NOT a real
+game state.
